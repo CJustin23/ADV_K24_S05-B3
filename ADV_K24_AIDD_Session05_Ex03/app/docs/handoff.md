@@ -1,21 +1,25 @@
 # Bàn giao: đổi giờ lịch đặt phòng
 
-## Đã xong
-- Giao diện form "Đổi giờ" trong `src/MyBookings.jsx`: đã có nút mở form nhập giờ `Từ`/`Đến`, kiểm tra thiếu giờ hoặc `endTime <= startTime` ở phía client.
-- Các API nền đã có trong `server/index.js`: `GET /api/rooms`, `GET /api/bookings`, `POST /api/bookings`, `PATCH /api/bookings/:id/cancel`.
+## Đã xong (đã kiểm chứng đủ 3 quy tắc)
+- Hoàn thiện chức năng đổi giờ lịch ở màn "Lịch của tôi":
+  - **Backend (`server/index.js`)**: Thêm endpoint `PATCH /api/bookings/:id/reschedule` chạy trong transaction SQLite (`BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK`); kiểm tra định dạng giờ và `endTime > startTime`, kiểm tra trùng giờ cùng phòng, cùng ngày với các lịch chưa hủy khác (`excludeId = id`, trả HTTP `409` nếu trùng), đánh dấu hủy lịch cũ bằng `cancelled_at` và chèn dòng lịch mới rồi trả về lịch mới (gồm `id` mới).
+  - **Frontend (`src/MyBookings.jsx`)**: `saveTimeChange` gọi `PATCH /api/bookings/:id/reschedule`; khi có lỗi (kể cả trùng giờ) giữ form mở và hiển thị lỗi; khi thành công cập nhật state bằng lịch mới trả về (dùng `id` mới) và sắp xếp lại danh sách.
+- **Kiểm chứng thực tế**:
+  - `npm run build` sạch.
+  - Kiểm tra trên trình duyệt đủ 3 quy tắc: đổi giờ trùng `11:00–12:00` báo lỗi `"Phòng đã có người đặt trong giờ này"`; đổi giờ hợp lệ `09:30–10:30` lưu được và tải lại trang vẫn giữ `09:30–10:30`.
+  - Kiểm tra `npm run show:bookings`: lịch cũ `id=1` có `cancelled_at`, lịch mới `id=5` được tạo với `09:30–10:30` và `cancelled_at = null`.
 
-## Chưa xong / Lỗi phát hiện khi kiểm tra thực tế
-Chức năng đổi giờ lịch ở màn "Lịch của tôi" **chưa hoàn thành**, cụ thể:
-1. **Chưa lưu vào cơ sở dữ liệu**: `saveTimeChange` trong `src/MyBookings.jsx` mới chỉ cập nhật state tạm trên trình duyệt (`setBookings`), không gọi API backend. Khi tải lại trang, lịch quay về giờ cũ (`09:00–10:00`), đồng nghiệp vẫn thấy giờ cũ.
-2. **Chưa thực hiện quy tắc hủy lịch cũ và tạo lịch mới**: Backend (`server/index.js`) chưa có endpoint đổi giờ. Kiểm tra bằng `npm run show:bookings` cho thấy dòng lịch cũ không được đánh dấu `cancelled_at` và không có dòng lịch mới được tạo.
-3. **Chưa kiểm tra trùng giờ cùng phòng, cùng ngày**: Đổi giờ một lịch sang khung giờ đã có người đặt cùng phòng, cùng ngày (`Phòng Sen`, `2026-12-14`, `11:00–12:00`) không hề báo lỗi mà vẫn chấp nhận hiển thị trùng trên UI.
+## Lịch sử kiểm tra bàn giao trước đó (3 lỗi đã phát hiện & xử lý)
+Bản bàn giao ban đầu từng ghi "đổi giờ đã xong", nhưng kiểm tra thực tế trước khi làm tiếp phát hiện chưa đạt cả 3 quy tắc:
+1. `saveTimeChange` chỉ cập nhật state tạm, tải lại trang quay về giờ cũ.
+2. Backend chưa có endpoint đổi giờ, `npm run show:bookings` không ghi `cancelled_at` và không tạo dòng mới.
+3. Đổi sang khung giờ trùng cùng phòng, cùng ngày không báo lỗi.
+Các lỗi trên đã được ghi nhận lại vào bản bàn giao này và giao hội thoại mới xử lý xong hoàn toàn.
 
 ## Quyết định đã chốt
 - Đổi giờ phải được lưu vào cơ sở dữ liệu (`server/data.db`).
-- Đổi giờ không sửa dòng cũ: đánh dấu hủy lịch cũ (`cancelled_at`) và tạo lịch mới trong bảng `bookings` (chỉ thực hiện trong transaction khi không có xung đột giờ; nếu trùng giờ hoặc lỗi thì không được hủy lịch cũ).
-- Giờ trùng cùng phòng, cùng ngày (so với các lịch chưa hủy khác, loại trừ chính lịch đang đổi giờ để không tự xung đột với giờ cũ của chính nó) thì backend trả lỗi (ví dụ HTTP 409) và UI giữ nguyên form đổi giờ kèm thông báo lỗi rõ ràng.
-- Sau khi đổi giờ thành công, danh sách ở màn "Lịch của tôi" phải cập nhật đúng dữ liệu mới (bao gồm `id` mới để thao tác đổi giờ/hủy lịch tiếp theo hoạt động đúng).
+- Đổi giờ không sửa dòng cũ: đánh dấu hủy lịch cũ (`cancelled_at`) và tạo lịch mới trong transaction (nếu trùng giờ hoặc lỗi thì không được hủy lịch cũ).
+- Giờ trùng cùng phòng, cùng ngày (loại trừ chính lịch đang đổi giờ) thì backend trả lỗi `409` và UI giữ form mở kèm thông báo lỗi.
 
 ## Việc tiếp theo
-- **Làm ngay (ưu tiên trước)**: Hoàn thiện chức năng đổi giờ lịch ở màn "Lịch của tôi" theo đúng 3 quy tắc nghiệp vụ trên (`server/index.js` và `src/MyBookings.jsx`), kiểm tra `npm run build` sạch, kiểm chứng lại bằng thao tác trên web và `npm run show:bookings`.
-- **Chưa làm ở lượt này**: Ô tìm kiếm cho danh sách ở màn "Lịch của tôi" (chỉ làm sau khi chức năng đổi giờ đã kiểm đủ 3 quy tắc).
+- Thêm ô tìm kiếm cho danh sách ở màn "Lịch của tôi" (chưa làm ở lượt này theo yêu cầu bài toán).
