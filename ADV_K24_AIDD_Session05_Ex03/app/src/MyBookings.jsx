@@ -11,6 +11,12 @@ function formatDate(isoDate) {
   return `${weekday}, ${dd}/${mm}`;
 }
 
+function sortBookings(list) {
+  return [...list].sort(
+    (a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime) || a.id - b.id,
+  );
+}
+
 export default function MyBookings({onBookRoom}) {
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -88,10 +94,30 @@ export default function MyBookings({onBookRoom}) {
       setEditError('Giờ kết thúc phải sau giờ bắt đầu.');
       return;
     }
-    setBookings((prev) =>
-      prev.map((item) => (item.id === id ? {...item, startTime: editStartTime, endTime: editEndTime} : item)),
-    );
-    setEditingId(null);
+    setSavingId(id);
+    setEditError('');
+    setError('');
+    try {
+      const response = await fetch(`/api/bookings/${id}/reschedule`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({startTime: editStartTime, endTime: editEndTime}),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.error || 'Không thể đổi giờ lịch đặt phòng.');
+      }
+      if (!result || !result.id) {
+        throw new Error('Phản hồi từ máy chủ không hợp lệ.');
+      }
+      setBookings((prev) => sortBookings(prev.map((item) => (item.id === id ? result : item))));
+      setEditingId(null);
+      setEditError('');
+    } catch (err) {
+      setEditError(err.message);
+    } finally {
+      setSavingId(null);
+    }
   };
 
   if (loading) {
@@ -150,6 +176,7 @@ export default function MyBookings({onBookRoom}) {
                           <button
                             type="button"
                             className="btn-secondary"
+                            disabled={savingId !== null || cancellingId !== null}
                             onClick={() => startEditing(booking)}
                           >
                             Đổi giờ
@@ -157,6 +184,7 @@ export default function MyBookings({onBookRoom}) {
                           <button
                             type="button"
                             className="btn-secondary"
+                            disabled={savingId !== null || cancellingId !== null}
                             onClick={() => {
                               setEditingId(null);
                               setEditError('');
