@@ -1,6 +1,15 @@
 import {createServer} from 'node:http';
 import {db} from './db.js';
 
+const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
 const send = (response, status, body) => {
   response.writeHead(status, {'content-type': 'application/json; charset=utf-8'});
   response.end(JSON.stringify(body));
@@ -11,6 +20,34 @@ const readJson = async (request) => {
   for await (const chunk of request) raw += chunk;
   return JSON.parse(raw);
 };
+
+const isValidTime = (value) => typeof value === 'string' && TIME_PATTERN.test(value);
+
+const withTransaction = (fn) => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback errors if the transaction is already inactive.
+    }
+    throw error;
+  }
+};
+
+const findConflict = ({roomId, date, startTime, endTime, excludeId = null}) =>
+  db
+    .prepare(
+      `SELECT id FROM bookings
+       WHERE room_id = ? AND date = ? AND cancelled_at IS NULL
+         AND (? IS NULL OR id != ?)
+         AND start_time < ? AND end_time > ?`,
+    )
+    .get(roomId, date, excludeId, excludeId, endTime, startTime);
 
 const BOOKING_SELECT = `
   SELECT b.id, b.room_id AS roomId, r.name AS roomName, b.owner, b.title,
@@ -43,14 +80,71 @@ createServer(async (request, response) => {
     if (!roomId || !owner || !title || !date || !startTime || !endTime || endTime <= startTime) {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
-    const clash = db
-      .prepare('SELECT id FROM bookings WHERE room_id = ? AND date = ? AND cancelled_at IS NULL AND start_time < ? AND end_time > ?')
-      .get(roomId, date, endTime, startTime);
+    const clash = findConflict({roomId, date, startTime, endTime});
     if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
     db.prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)').run(
       roomId, owner, title, date, startTime, endTime,
     );
     return send(response, 201, {ok: true});
+  }
+  const rescheduleMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/reschedule$/);
+  if (request.method === 'PATCH' && rescheduleMatch) {
+    const id = Number(rescheduleMatch[1]);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return send(response, 404, {error: 'Không tìm thấy'});
+    }
+    let body;
+    try {
+      body = await readJson(request);
+    } catch {
+      return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
+    }
+    const {startTime, endTime} = body || {};
+    if (!isValidTime(startTime) || !isValidTime(endTime)) {
+      return send(response, 400, {error: 'Vui lòng chọn đầy đủ giờ bắt đầu và giờ kết thúc.'});
+    }
+    if (endTime <= startTime) {
+      return send(response, 400, {error: 'Giờ kết thúc phải sau giờ bắt đầu.'});
+    }
+    try {
+      const updatedBooking = withTransaction(() => {
+        const existing = db
+          .prepare('SELECT id, room_id, owner, title, date FROM bookings WHERE id = ? AND cancelled_at IS NULL')
+          .get(id);
+        if (!existing) {
+          throw new HttpError(404, 'Không tìm thấy lịch đặt phòng hoặc lịch đã bị hủy.');
+        }
+        const clash = findConflict({
+          roomId: existing.room_id,
+          date: existing.date,
+          startTime,
+          endTime,
+          excludeId: id,
+        });
+        if (clash) {
+          throw new HttpError(409, 'Phòng đã có người đặt trong giờ này');
+        }
+        const cancelResult = db
+          .prepare('UPDATE bookings SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL')
+          .run(new Date().toISOString(), id);
+        if (cancelResult.changes === 0) {
+          throw new HttpError(404, 'Không tìm thấy lịch đặt phòng hoặc lịch đã bị hủy.');
+        }
+        const insertResult = db
+          .prepare(
+            'INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)',
+          )
+          .run(existing.room_id, existing.owner, existing.title, existing.date, startTime, endTime);
+        const newId = Number(insertResult.lastInsertRowid);
+        return db.prepare(`${BOOKING_SELECT} WHERE b.id = ?`).get(newId);
+      });
+      return send(response, 200, updatedBooking);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return send(response, error.status, {error: error.message});
+      }
+      return send(response, 500, {error: 'Không thể đổi giờ lịch đặt phòng.'});
+    }
   }
   const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
   if (request.method === 'PATCH' && cancelMatch) {
